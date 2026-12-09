@@ -1,0 +1,464 @@
+# ClipClean — Specification
+
+> Working name. Desktop audio clip cleanup tool for game audio sound design.
+> This document is the source of truth for implementation. Work milestone by milestone (§12). When the spec is ambiguous, choose the simplest option that satisfies the acceptance criteria and note the decision in `docs/DECISIONS.md`.
+
+---
+
+## 1. Purpose
+
+A fast, offline desktop app for cleaning up short audio clips (SFX, foley, VO takes) before they go into a game engine. The user loads a clip, sees the waveform and spectrogram, marks noise-only regions, builds a chain of processing operations (denoise, EQ, gain, normalize, trim, fades), previews A/B, and exports. The same chain can be saved as a preset and batch-applied to a folder.
+
+### Goals
+- Linux (x86_64) and Windows 10/11 (x64) desktop app.
+- Install with no dependencies for the end user (AppImage on Linux, `.exe` installer on Windows).
+- Offline, non-destructive processing. Originals are never modified.
+- Fast: process a 60 s stereo 48 kHz clip with the full chain in < 1 s on a modern desktop CPU.
+- Desktop app first. The DSP core stays free of JUCE so it can later be wrapped as a plugin for common audio editors and DAWs. The v1 core is whole-buffer and offline; the plugin shape (realtime insert vs offline/ARA) is an open decision (§13) and v1 does not add a streaming interface for it.
+- Open source (AGPLv3) on GitHub, with CI on every push and release artifacts on tags.
+
+### Primary user and workflow
+The first user is a sound designer working on game SFX (footsteps, impacts, occasional voice). The main workflow is one clip at a time: select a stretch that is only noise, and have that noise removed everywhere in the clip. Batch processing is secondary.
+
+### Non-goals (v1)
+- Real-time / live input processing.
+- Multitrack editing, timelines, mixing.
+- ML-based denoising (keep the interface open for it, see §6.3).
+- macOS (should not be broken deliberately, but not built or tested).
+- Sample-rate conversion (v1 keeps the source rate; see M7).
+
+---
+
+## 2. Tech stack
+
+| Concern | Choice | Notes |
+|---|---|---|
+| Language | C++20 | |
+| Build | CMake ≥ 3.22, Ninja | |
+| App framework | JUCE 9 (pinned tag `9.0.7` via `FetchContent`, AGPLv3) | GUI, audio I/O, file formats, playback |
+| FFT (core) | `pocketfft` header-only (`pocketfft_hdronly.hpp`, BSD) | Keeps the core free of JUCE |
+| Loudness | `libebur128` (MIT) via `FetchContent` | LUFS integrated + true peak |
+| JSON (core) | `nlohmann/json` (MIT) via `FetchContent` | Presets, project sidecars |
+| Tests | Catch2 v3 via `FetchContent` | |
+| Packaging | `linuxdeploy` → AppImage; Inno Setup → Windows installer | |
+| CI | GitHub Actions, matrix `ubuntu-22.04` + `windows-2022` | |
+
+JUCE config flags: `JUCE_WEB_BROWSER=0`, `JUCE_USE_CURL=0`, `JUCE_USE_MP3AUDIOFORMAT=1`. The project is AGPLv3, which is how JUCE is licensed here.
+
+Linux build deps (document them in the README and install them in CI):
+`ninja-build libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libgl1-mesa-dev`. JUCE builds its `juceaide` helper during configure, and that needs the freetype and fontconfig headers, so even a CLI-only build needs these installed.
+
+---
+
+## 3. Repository layout
+
+The repository root is the project root.
+
+```
+./
+├── CMakeLists.txt
+├── CMakePresets.json           # debug, release, asan
+├── AGENTS.md                   # instructions for coding agents (CLAUDE.md points here)
+├── CONTRIBUTING.md
+├── LICENSE                     # AGPLv3
+├── cmake/                      # FetchContent helpers, warnings, sanitizers
+├── core/                       # libclipclean_core — NO JUCE DEPENDENCY
+│   ├── include/clipclean/
+│   │   ├── AudioBuffer.hpp     # planar float buffer + sample rate
+│   │   ├── Region.hpp
+│   │   ├── Op.hpp              # Op interface + registry
+│   │   ├── Chain.hpp           # ordered list of ops, render()
+│   │   ├── ops/                # Gain, Eq, Denoise, Normalize, Trim, Fade, DcRemove
+│   │   ├── dsp/                # Biquad, Stft, NoiseProfile, Smoothing
+│   │   ├── Analysis.hpp        # peak, RMS, LUFS, true peak, clip detection
+│   │   └── Serialization.hpp   # chain/preset <-> JSON
+│   └── src/
+├── cli/                        # clipclean-cli (uses core + minimal file I/O)
+├── app/                        # JUCE standalone GUI
+│   ├── Main.cpp
+│   ├── MainComponent.*
+│   ├── WaveformView.*
+│   ├── SpectrogramView.*
+│   ├── ChainPanel.*
+│   ├── OpEditors/
+│   ├── Transport.*
+│   ├── RenderEngine.*          # background render, debounce, cancellation
+│   └── BatchDialog.*
+├── plugin/                     # (M8, later) VST3 wrapper around core
+├── tests/
+│   ├── core/                   # unit tests per op and dsp block
+│   └── fixtures/               # small generated WAVs (generated by test code, not committed if > 1 MB)
+├── packaging/
+│   ├── linux/                  # .desktop, icon, AppImage script
+│   └── windows/                # Inno Setup .iss
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── DECISIONS.md
+│   ├── PERF.md
+│   └── QA.md
+└── .github/workflows/ci.yml
+```
+
+### Hard rules
+1. `core/` must compile and pass tests with no JUCE headers anywhere. Enforce it: the core target links nothing from JUCE.
+2. File decoding/encoding lives outside the core. The app uses JUCE `AudioFormatManager`. The CLI links JUCE's `juce_audio_formats` module (no GUI modules), so it reads every format the app reads.
+3. Every op is a pure function of (input buffer, params, clip context) → output buffer. No hidden state between renders.
+
+---
+
+## 4. Data model
+
+### 4.1 AudioBuffer (core)
+- Planar `float` storage: `std::vector<std::vector<float>>` or one contiguous block with channel stride.
+- `sampleRate` (double), `numChannels` (1–8), `numFrames`.
+- Internal processing in `float`. Filter state and accumulators in `double`.
+
+### 4.2 Region
+```cpp
+struct Region { int64_t start; int64_t end; }; // sample frames, [start, end)
+```
+A clip carries:
+- `noiseRegions` — `std::vector<Region>`: noise-only segments used by Denoise.
+- `selection` — `std::optional<Region>`: current UI selection, used for "Trim to selection" and loop preview.
+
+### 4.3 Op
+```cpp
+struct OpContext {
+    const std::vector<Region>& noiseRegions; // in ORIGINAL clip frames
+    const std::atomic<bool>* cancel;          // may be null
+    RenderCache* cache;                       // may be null; owned by the caller
+};
+
+struct OpResult {
+    AudioBuffer buffer;
+    std::vector<std::string> warnings;
+};
+
+class Op {
+public:
+    virtual ~Op() = default;
+    virtual std::string typeId() const = 0;          // "gain", "eq", ...
+    virtual bool enabled() const = 0;
+    virtual void setEnabled(bool) = 0;
+    virtual OpResult process(const AudioBuffer& in, const OpContext&) const = 0;
+    virtual nlohmann::json toJson() const = 0;
+    virtual void fromJson(const nlohmann::json&) = 0;
+    virtual std::unique_ptr<Op> clone() const = 0;
+};
+```
+- An op registry maps `typeId` to a factory, used for deserialization.
+- **Region coordinate rule:** noise regions are always stored in original-clip frames. Denoise learns its profile from its own input buffer (so gain or EQ placed before it are accounted for), using the regions as stored. This is only valid when no op before Denoise changes length or timing. If a Trim precedes Denoise, Denoise passes through and warns ("Move Denoise before Trim"). The default chain puts Denoise before Trim (see §5.8).
+- **Caching:** ops hold no state between renders. Expensive intermediates (Denoise STFT and noise profile) live in a `RenderCache` owned by the chain's caller and passed through `OpContext`. Dropping the cache never changes output, only speed.
+
+### 4.4 Chain
+- Ordered `std::vector<std::unique_ptr<Op>>`.
+- `AudioBuffer render(const AudioBuffer& original, const ClipState&, cancel)`. Applies enabled ops in order.
+- Serializable to and from JSON (this is also the preset format).
+
+### 4.5 Preset / sidecar JSON
+```json
+{
+  "format": "clipclean-chain",
+  "version": 1,
+  "ops": [
+    { "type": "dc_remove", "enabled": true },
+    { "type": "denoise", "enabled": true,
+      "reduction_db": 12.0, "sensitivity": 1.5,
+      "freq_smoothing_hz": 120.0, "time_smoothing_ms": 40.0,
+      "fft_size": 2048 },
+    { "type": "eq", "enabled": true, "bands": [
+      { "kind": "low_cut", "freq": 80.0, "slope_db_oct": 24 },
+      { "kind": "peak", "freq": 3000.0, "gain_db": -3.0, "q": 1.2 }
+    ]},
+    { "type": "normalize", "enabled": true, "mode": "peak", "target": -1.0, "peak_ceiling_dbfs": -1.0 },
+    { "type": "fade", "enabled": true, "in_ms": 5.0, "out_ms": 10.0, "curve": "equal_power" }
+  ]
+}
+```
+- **Preset** = chain only (no regions). Batch-applicable.
+- **Project sidecar** = `<hash>.clipclean.json` in the app data folder (`juce::File::userApplicationDataDirectory`/ClipClean/sidecars), keyed by a hash of the source file's audio content. Nothing is written next to the source, so asset folders under version control stay clean, and sidecars survive renames and moves. Contains chain + noise regions + source file name (for display) + hash.
+- Unknown fields are ignored. Unknown op types are kept as opaque JSON and passed through on save, with a warning in the UI.
+- Version migrations go in `Serialization.cpp`.
+
+---
+
+## 5. Operations (DSP spec)
+
+All parameters must be clamped to their ranges on load. Defaults are in **bold**.
+
+### 5.1 Gain
+- `gain_db`: −60 … +24, **0**.
+- Linear multiply. Exact (tests compare bit-for-bit against `x * 10^(g/20)`).
+
+### 5.2 DC Remove
+- One-pole high-pass at 5 Hz, processed forward then backward (zero-phase, possible since we're offline).
+- No parameters besides `enabled`.
+
+### 5.3 EQ (parametric)
+- Up to 8 bands. Band kinds: `low_cut`, `high_cut`, `low_shelf`, `high_shelf`, `peak`, `notch`.
+- `freq`: 20 … min(20000, 0.45·fs), `gain_db`: −24 … +24 (shelf/peak), `q`: 0.1 … 18, **0.707**.
+- `low_cut`/`high_cut` take `slope_db_oct` ∈ {12, 24, 36, 48}, implemented as cascaded 2nd-order Butterworth sections (correct per-section Q values, not all 0.707).
+- Coefficients from the RBJ Audio EQ Cookbook. Direct Form I or TDF-II with `double` state.
+- `phase` option: `minimum` (**default**, normal IIR) or `zero` (forward-backward filtfilt; this squares the magnitude, so halve gain_db per pass and document it). `zero` is nice-to-have; implement it after M1 if time allows.
+- The UI needs a magnitude response curve. Expose `std::vector<double> magnitudeResponseDb(const std::vector<double>& freqs, double fs)` from the core.
+
+### 5.4 Denoise (spectral gate) — the core feature
+Stationary-noise reduction using a noise profile learned from user-marked regions.
+
+**STFT**
+- `fft_size` ∈ {1024, **2048**, 4096}, hop = fft_size / 4.
+- Periodic Hann window for analysis and synthesis. Normalize overlap-add by Σw² so that analysis→synthesis with unity gain is perfect reconstruction (test: error < 1e−5).
+- Pad the signal by `fft_size` at both ends (zeros or reflect, choose and document) so the edges reconstruct correctly. Crop back to the original length.
+- Process each channel independently.
+
+**Noise profile**
+- Use frames whose window falls entirely inside a noise region. If fewer than 8 such frames exist, also accept frames whose center falls inside a region.
+- For each bin k, compute `mean_db[k]` and `std_db[k]` of `20·log10(|X|+ε)` over those frames.
+- Profile per channel. For stereo, also offer `link_channels` (**false**). When true, use the average profile across channels.
+
+**Mask**
+- `thresh_db[k] = mean_db[k] + sensitivity · std_db[k]`. `sensitivity`: 0 … 4, **1.5**.
+- Soft knee: `m = sigmoid((|X|_db − thresh_db) / knee_db)` with `knee_db` = 3 (constant, not exposed in v1).
+- Smooth the mask:
+  - frequency: box/triangular kernel of width `freq_smoothing_hz` (0 … 1000, **120**), converted to bins.
+  - time: box/triangular kernel of width `time_smoothing_ms` (0 … 300, **40**), converted to frames.
+  - Implement as a separable 2D convolution.
+- Gain: `g = floor + (1 − floor) · m_smoothed`, `floor = 10^(−reduction_db/20)`. `reduction_db`: 0 … 48, **12**.
+- Multiply the complex STFT by g (phase untouched), then iSTFT.
+
+**Behavior**
+- No noise regions → op is a passthrough and reports a warning ("Mark at least one noise region"). It must not throw.
+- Total noise duration < 0.25 s → process, but warn about an unreliable profile.
+- Clip shorter than `fft_size` → zero-pad and process, crop back to length.
+- `sensitivity` and `reduction_db` must be cheap to re-render. Cache the STFT and the noise profile keyed on (buffer identity, fft_size, regions) so that tweaking only re-does mask + iSTFT.
+
+**Shared profile for batch (M5):** a noise profile (mean_db/std_db per bin, plus fft_size and sample rate) can be learned from noise regions marked across several clips (typically 5 to 10 out of a batch recorded in the same conditions) and stored in a preset. When a preset carries a profile, Denoise uses it for files without their own regions. If the file's sample rate or fft_size differs from the profile's, Denoise passes through and warns.
+
+**Future (keep the door open, don't implement):** a `DenoiseModel` interface so an ML denoiser (RNNoise, DeepFilterNet via ONNX Runtime) can become another op type later.
+
+### 5.5 Normalize
+- `mode`: **`peak`** | `rms` | `lufs`. Peak is the default because typical clips (footsteps, impacts) are often shorter than the 400 ms integrated loudness needs. Expect to revisit after real use.
+- `peak`: target −24 … 0 dBFS, **−1**. Sample peak.
+- `rms`: target −40 … −6 dBFS, **−20**. RMS over the whole clip, all channels.
+- `lufs`: target −36 … −6 LUFS, **−18**. Integrated loudness via libebur128.
+- `peak_ceiling_dbfs`: −12 … 0, **−1**. True peak (libebur128 `EBUR128_MODE_TRUE_PEAK`). If the LUFS gain would push true peak above the ceiling, reduce gain to meet the ceiling and emit a warning stating the achieved LUFS. No limiter in v1.
+- Clips too short for integrated loudness (< 400 ms, gated block issue): fall back to short-term/momentary max or RMS, and warn. Document the choice.
+
+### 5.6 Trim
+- `mode`: `silence` | `selection` | `manual`.
+- `silence`: remove leading and trailing audio below `threshold_db` (−90 … −20, **−60** dBFS, measured on max across channels with a 5 ms RMS window), keeping `pad_ms` (0 … 500, **10**) of audio.
+- `selection`: crop to the clip's selection region (stored in the op as frames when the user applies it, so the chain stays deterministic).
+- `manual`: `start_ms`, `end_ms`.
+
+### 5.7 Fade
+- `in_ms`: 0 … 5000, **5**. `out_ms`: 0 … 5000, **10**.
+- `curve`: `linear` | **`equal_power`** (sin/cos) | `exponential`.
+- If in + out > length, scale both proportionally.
+
+### 5.8 Default chain for a new clip
+`dc_remove` → `denoise` (disabled until noise regions exist) → `eq` (empty) → `trim` (silence, disabled) → `normalize` (peak, disabled) → `fade` (enabled, 5/10 ms).
+The user can reorder, add, remove and toggle ops.
+
+---
+
+## 6. Analysis (core)
+`Analysis analyze(const AudioBuffer&)` returns: duration, sample rate, channels, sample peak dBFS per channel, true peak dBTP, RMS dBFS, integrated LUFS (where valid), number of clipped samples (|x| ≥ 1.0), DC offset per channel.
+Shown in the UI for both original and processed versions.
+
+---
+
+## 7. CLI — `clipclean-cli`
+The CLI exists for batch use **and so the DSP can be verified headlessly**. Every core feature must be reachable from it.
+
+```
+clipclean-cli analyze <in>
+clipclean-cli render  <in> -o <out> --chain <preset.json> [--noise 0.0-0.8,3.2-3.6] [--format wav24|wav16|wavf32]
+clipclean-cli batch   --chain <preset.json> --in <dir> --out <dir> [--recursive] [--suffix _clean] [--overwrite] [--jobs N]
+clipclean-cli noise-profile <in> --noise <ranges> [--fft 2048] --dump <profile.csv>   # debug aid
+```
+- `--noise` ranges are in seconds.
+- In batch mode, noise regions come from each file's sidecar if present. Otherwise Denoise passes through with a warning in the batch report.
+- Exit codes: 0 ok, 1 usage error, 2 I/O error, 3 processing error. `--json` flag makes the output machine-readable.
+
+---
+
+## 8. GUI (JUCE standalone app)
+
+### 8.1 Layout
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ Toolbar: Open | Open Folder | Export | Batch… | Presets ▾ | A/B  │
+├───────────────┬──────────────────────────────────┬───────────────┤
+│ Clip list     │ Waveform (original/processed)    │ Chain panel   │
+│ (folder       │ ─────────────────────────────────│ - op list     │
+│  browser,     │ Spectrogram (toggle)             │   drag reorder│
+│  status dot   │                                  │   enable box  │
+│  per clip)    │ Regions: noise = red overlay     │ - op editor   │
+│               │          selection = blue        │   (params)    │
+├───────────────┴──────────────────────────────────┴───────────────┤
+│ Transport: ▶/■  loop sel  position  | Analysis: peak/LUFS orig→out│
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### 8.2 Waveform and regions
+- Waveform drawn from a cached min/max-per-pixel pyramid (or `juce::AudioThumbnail`). Must stay smooth at 60 fps on a 10-minute file.
+- Overlay of the processed waveform (toggle) in a contrasting color.
+- Zoom: Ctrl+wheel (centered on cursor). Scroll: wheel / shift+wheel. Zoom-to-fit: `F`.
+- Click-drag selects. `N` turns the selection into a noise region. Noise regions can be resized by dragging edges and deleted with right-click → Delete or `Del` when hovered/selected.
+- Clicking sets the playhead.
+
+### 8.3 Spectrogram
+- Computed on a background thread. Log-frequency axis option, dB color map (perceptually uniform, e.g. magma/viridis LUT). Range −120 … 0 dB, adjustable floor.
+- Shows the processed signal when A/B is on B. Comparing denoise before and after is the main use.
+
+### 8.4 Chain panel
+- List of ops with enable checkboxes and drag-to-reorder. "+" adds an op from a menu.
+- Editor for the selected op:
+  - Sliders with numeric entry, double-click resets to default.
+  - EQ: interactive response curve with draggable band nodes (freq/gain on drag, Q on wheel), drawn over a live spectrum of the clip.
+  - Denoise: a "Noise regions: N (total X.XX s)" label, a button to jump to them, and a plot of the noise profile (mean_db per bin) once computed.
+- Op warnings show as an icon with a tooltip on the op row.
+
+### 8.5 Preview and A/B
+- Any parameter change triggers a re-render on a background thread (`juce::ThreadPool` or a dedicated thread), debounced 120 ms. An in-flight render is cancelled through the cancel flag.
+- When the render completes, the result buffer is swapped in atomically (shared_ptr swap) for playback. **No allocation, locks or file I/O on the audio thread.**
+- `B` key / toolbar toggle: A = original, B = processed. Playhead position is kept when toggling. Loudness-matched A/B is an option (toggle), so "louder" doesn't get mistaken for "better".
+- `Space` play/stop. `L` toggles loop-on-selection.
+
+### 8.6 Undo
+- Every committed edit (slider release, region add/remove, op add/remove/reorder) pushes a chain+regions snapshot. Ctrl+Z / Ctrl+Shift+Z (and Ctrl+Y on Windows). Snapshots are small JSON, so memory isn't a concern.
+
+### 8.7 Export
+- Ctrl+E. Formats: WAV 16-bit (TPDF dither), **WAV 24-bit**, WAV 32-bit float. FLAC 16/24 as a nice-to-have.
+- Same sample rate as the source in v1.
+- Default name `<name>_clean.wav` in a remembered export folder. Never overwrite the source without an explicit confirmation dialog.
+- If the processed peak is > 0 dBFS (for integer formats), warn before export with an option to apply a gain fix.
+- The sidecar is saved automatically on export, and on clip switch if there were changes.
+
+### 8.8 Batch dialog
+- Pick a preset (or the current chain), an input folder (recursive checkbox), an output folder, a suffix and a format.
+- Runs on a thread pool with a progress bar, cancel button, and per-file result list (ok / warning / error with message). Export a report as CSV.
+
+### 8.9 Misc
+- Drag and drop files or folders onto the window.
+- Supported inputs: WAV, AIFF, FLAC, OGG, MP3.
+- Settings (last folders, export format, theme, A/B loudness-match) in `juce::PropertiesFile`.
+- Dark theme by default. Custom `LookAndFeel` with a clean flat style, no JUCE defaults visible.
+- Unicode paths must work on Windows (use `juce::File` everywhere in the app).
+
+---
+
+## 9. Threading model
+- **Message thread:** UI only.
+- **Audio thread:** reads the current playback buffer via an atomically swapped `std::shared_ptr<const AudioBuffer>`. Releasing the old buffer must not happen on the audio thread. Hand it back to the message thread through a lock-free queue or a deferred release.
+- **Render thread(s):** chain rendering, spectrogram, analysis, waveform pyramid.
+- **Batch:** thread pool, one file per job, `--jobs` default = hardware threads − 1.
+- Core ops must check `cancel` at least once per STFT block or per ~64k samples.
+
+---
+
+## 10. Quality and conventions
+- Compiler warnings: `-Wall -Wextra -Wpedantic -Wconversion -Wshadow` (GCC/Clang), `/W4` (MSVC). Warnings are errors in the core and the CLI.
+- Debug Linux builds have ASan + UBSan available through a CMake option `CLIPCLEAN_SANITIZE=ON`.
+- `clang-format` (provide a `.clang-format`, LLVM-based, 4-space indent, 100 columns) and `clang-tidy` basics.
+- No exceptions escape the core's public API boundaries in the audio path. Use a `Result<T>` / status + warnings vector for ops.
+- No `new`/`delete` in app code outside JUCE idioms. Prefer RAII and `std::unique_ptr`.
+- Floating-point: denormal protection (`juce::ScopedNoDenormals` in the app, FTZ/DAZ set in core render entry point on x86).
+
+---
+
+## 11. Testing
+
+### 11.1 Unit tests (core, Catch2)
+- **STFT identity:** random noise, gate fully open (reduction 0) → output equals input within 1e−5, for every fft_size, for lengths shorter than one frame, exactly one frame, and odd lengths.
+- **Gain:** exact.
+- **Biquad:** for each band kind, measured magnitude response (probe with sines or impulse response + FFT) matches the analytic response within 0.1 dB from 20 Hz to 0.45·fs, at 44.1/48/96 kHz.
+- **Low cut slopes:** attenuation at one octave below cutoff matches 12/24/36/48 dB/oct within ±1.5 dB (asymptotic check two octaves below).
+- **Denoise on synthetic data:** 1 kHz + 440 Hz tones at −12 dBFS each, gated on/off, plus white noise at −40 dBFS, with the first 0.5 s noise-only. Requirements: noise-only segment energy reduced by ≥ (reduction_db − 2) dB, tone level (measured per tone with a Goertzel filter, not broadband energy) changed by < 0.5 dB.
+- **Denoise after gain:** a +6 dB Gain placed before Denoise does not change how much noise is removed (profile is learned from Denoise's input).
+- **Denoise after trim:** passthrough + warning.
+- **Denoise no regions:** passthrough + warning.
+- **Normalize LUFS:** result within ±0.1 LU of target on a 10 s pink noise fixture. The ceiling constraint is respected.
+- **Normalize peak:** exact to ±0.01 dB.
+- **Trim silence:** a fixture with known silent padding gets trimmed to the expected frame ± 5 ms window.
+- **Fades:** first/last sample and midpoint values match the curve formula.
+- **Serialization:** round-trip every op. Unknown op preserved. Out-of-range values clamped.
+- **Determinism:** same input + chain → bit-identical output across two renders.
+
+Fixtures are generated in test code (seeded RNG). Don't commit binary fixtures larger than 1 MB.
+
+### 11.2 CLI integration tests
+CTest runs the CLI on generated files and checks exit codes and the `--json` analysis output.
+
+### 11.3 Performance benchmark
+`clipclean-cli bench` (or a separate target) renders a 60 s stereo 48 kHz clip through the full default chain with denoise enabled and prints wall time. Target < 1 s (release build). Track the number in `docs/PERF.md`.
+
+### 11.4 GUI
+Manual checklist in `docs/QA.md`, updated per milestone (load, select, noise region, A/B, export, batch, undo, drag-drop, unicode path).
+
+---
+
+## 12. Milestones
+
+Each milestone ends with: a green CI on Linux and Windows, all tests passing, and a short entry in `CHANGELOG.md`.
+
+**M0 — Scaffolding**
+- CMake project, FetchContent for JUCE (pinned), pocketfft, libebur128, nlohmann/json, Catch2.
+- Empty core library with one test, CLI printing `--version`, JUCE app opening an empty window.
+- CI matrix builds all three targets and runs tests.
+- ✅ Accept: `cmake --preset release && cmake --build --preset release && ctest` passes on both OSes.
+
+**M1 — Core DSP + CLI**
+- AudioBuffer, Region, Op, Chain, registry, serialization.
+- Ops: Gain, DcRemove, Eq, Denoise, Normalize, Trim, Fade. Analysis.
+- CLI `analyze`, `render`, `batch`, `noise-profile`.
+- ✅ Accept: all of §11.1 and §11.2 pass. Benchmark meets the target or the gap is documented.
+
+**M2 — App: load, view, play**
+- Open file / folder, clip list, waveform with zoom/scroll, playback with playhead, analysis readout.
+- ✅ Accept: open a 10 min WAV, scroll and zoom smoothly, play without dropouts.
+
+**M3 — Regions + chain UI + live preview**
+- Selection, noise regions (create/resize/delete), chain panel with all ops and editors, background render with debounce/cancel, A/B toggle, processed waveform overlay, undo/redo.
+- ✅ Accept: dragging a denoise slider updates audible output within ~200 ms on a 30 s clip. The audio thread never blocks (verify with a stress test: drag sliders continuously during playback).
+
+**M4 — Spectrogram + EQ curve + noise profile plot**
+- ✅ Accept: spectrogram correctly shows denoise effect in B. EQ nodes are draggable and the curve matches `magnitudeResponseDb`.
+
+**M5 — Export, sidecars, presets, batch**
+- Export formats and dither, clipping warning, sidecar auto-save/load, preset save/load/manage, batch dialog with report.
+- Shared noise profile: learn from regions marked in several clips, store in a preset, apply to a whole batch (§5.4).
+- ✅ Accept: batch 200 short clips with a preset carrying a shared profile, noise reduced in all of them, report correct, no originals touched.
+
+**M6 — Packaging**
+- Linux AppImage (desktop file, icon), Windows Inno Setup installer (Start menu entry, uninstaller, file association optional). A release workflow on tags `v*` builds both and attaches them to a GitHub Release.
+- ✅ Accept: fresh Windows VM and fresh Ubuntu/Pop!_OS install the artifact and run it with no extra steps.
+
+**M7 — Polish**
+- Loudness-matched A/B, FLAC export, sample-rate conversion on export (r8brain-free-src, MIT), keyboard shortcut help overlay, theme pass.
+
+**M8 — (Later) Plugin**
+- `plugin/` target: VST3 wrapping the core chain with a "Learn noise" capture mode for the denoiser. Optional ARA2 investigation for region selection inside the DAW.
+
+---
+
+## 13. Open decisions (owner: Sam)
+- [ ] Final app name.
+- [x] JUCE license: AGPLv3, project is open source.
+- [ ] Default LUFS target for game SFX (currently −18). Ask the end user. Normalize defaults to peak mode meanwhile.
+- [x] Sidecar location policy: app data folder, keyed by content hash.
+- [x] CLI file I/O: link `juce_audio_formats`.
+- [ ] Plugin shape (M8): realtime insert (needs a streaming core API next to the whole-buffer one) vs offline/ARA (reuses the whole-buffer core). Also which hosts matter most.
+- [ ] JUCE 9 vs JUCE 8: pinned to 9.0.7 because the 8.x line only gets security releases now. Confirm.
+
+---
+
+## 14. Working instructions for the coding agent
+1. Read this spec fully before starting. Work on one milestone at a time, in order.
+2. Build commands: provide `CMakePresets.json` with `debug`, `release`, `asan` presets. Use them in every instruction and in CI.
+3. Run the full test suite after every meaningful change. Don't move to the next milestone with failing tests.
+4. When you can't see the GUI, verify behavior through the core tests and the CLI. Put logic in the core or in testable non-UI classes (e.g. `RenderEngine`) rather than in Components.
+5. Record non-obvious choices in `docs/DECISIONS.md` (date, decision, reason, alternatives).
+6. Keep commits small and scoped, with one-line messages prefixed by area (`[core] denoise mask smoothing`, see CONTRIBUTING.md).
+7. Never add a dependency that isn't listed in §2 without logging it in DECISIONS.md with license and reason.
+8. If a spec requirement turns out to be wrong or impossible, stop and write the problem and proposed change in `docs/DECISIONS.md` instead of silently deviating.
