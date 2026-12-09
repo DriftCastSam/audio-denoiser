@@ -1,0 +1,9 @@
+{
+  "format": "clipclean-chain",
+  "version": 1,
+  "ops": [
+    { "type": "dc_remove", "enabled": true },
+    { "type": "denoise", "enabled": true, "reduction_db": 12.0, "knee_db": 1.0 },
+    { "type": "spot_fix", "enabled": true, "mode": "match_surroundings", "fade_ms": 5.0 }
+  ]
+}

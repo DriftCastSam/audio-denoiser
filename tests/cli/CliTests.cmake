@@ -1,0 +1,166 @@
+# Runs one CLI integration case. Expects CLI, FIXTURE, CHAIN, WORK and CASE to be defined.
+
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}")
+
+function(fixture kind path)
+    execute_process(COMMAND "${FIXTURE}" ${kind} "${path}" RESULT_VARIABLE rc)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "make_fixture ${kind} failed")
+    endif()
+endfunction()
+
+# Runs the CLI and checks its exit code. Stdout ends up in the variable named by out_var.
+function(run_cli expected_rc out_var)
+    execute_process(COMMAND "${CLI}" ${ARGN}
+        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    if(NOT rc STREQUAL "${expected_rc}")
+        message(FATAL_ERROR "clipclean-cli ${ARGN}\nexpected exit ${expected_rc}, got ${rc}\n"
+                            "stdout:\n${out}\nstderr:\n${err}")
+    endif()
+    set(${out_var} "${out}" PARENT_SCOPE)
+endfunction()
+
+if(CASE STREQUAL "analyze_json")
+    fixture(tone "${WORK}/tone.wav")
+    run_cli(0 out analyze "${WORK}/tone.wav" --json)
+    string(JSON channels GET "${out}" channels)
+    string(JSON rate GET "${out}" sample_rate)
+    string(JSON frames GET "${out}" frames)
+    string(JSON peak GET "${out}" sample_peak_dbfs 0)
+    if(NOT channels EQUAL 2 OR NOT frames EQUAL 48000 OR NOT rate MATCHES "^48000")
+        message(FATAL_ERROR "unexpected analysis: ${out}")
+    endif()
+    # CMake has no floating point comparison; -6 dBFS within 0.01 shows up as -6.00x or -5.99x.
+    if(NOT peak MATCHES "^-6\\.00|^-5\\.99")
+        message(FATAL_ERROR "peak should be -6 dBFS, got ${peak}")
+    endif()
+
+elseif(CASE STREQUAL "render")
+    fixture(noisy "${WORK}/noisy.wav")
+    run_cli(0 out render "${WORK}/noisy.wav" -o "${WORK}/out/clean.wav" --chain "${CHAIN}"
+            --noise 0-0.9 --format wav24 --json)
+    string(JSON warnings LENGTH "${out}" warnings)
+    string(JSON frames GET "${out}" analysis frames)
+    if(NOT warnings EQUAL 0 OR NOT frames EQUAL 144000)
+        message(FATAL_ERROR "unexpected render result: ${out}")
+    endif()
+    run_cli(0 analysis analyze "${WORK}/out/clean.wav" --json)
+    string(JSON frames GET "${analysis}" frames)
+    if(NOT frames EQUAL 144000)
+        message(FATAL_ERROR "written file has ${frames} frames")
+    endif()
+
+elseif(CASE STREQUAL "render_without_noise_warns")
+    fixture(noisy "${WORK}/noisy.wav")
+    run_cli(0 out render "${WORK}/noisy.wav" -o "${WORK}/clean.wav" --chain "${CHAIN}" --json)
+    string(JSON warning GET "${out}" warnings 0)
+    if(NOT warning MATCHES "^denoise: Mark at least one noise region")
+        message(FATAL_ERROR "expected a denoise warning, got: ${out}")
+    endif()
+
+elseif(CASE STREQUAL "exit_codes")
+    fixture(tone "${WORK}/tone.wav")
+    file(WRITE "${WORK}/bad.json" "{ not json")
+    run_cli(1 out)
+    run_cli(1 out frobnicate)
+    run_cli(1 out render "${WORK}/tone.wav" --chain "${CHAIN}")
+    run_cli(1 out render "${WORK}/tone.wav" -o "${WORK}/x.wav" --chain "${CHAIN}" --bogus)
+    run_cli(1 out render "${WORK}/tone.wav" -o "${WORK}/x.wav" --chain "${CHAIN}" --format mp3)
+    run_cli(1 out render "${WORK}/tone.wav" -o "${WORK}/x.wav" --chain "${WORK}/bad.json")
+    run_cli(1 out render "${WORK}/tone.wav" -o "${WORK}/x.wav" --chain "${CHAIN}" --noise 2-1)
+    run_cli(1 out render "${WORK}/tone.wav" -o "${WORK}/tone.wav" --chain "${CHAIN}")
+    run_cli(2 out analyze "${WORK}/missing.wav")
+    run_cli(2 out render "${WORK}/tone.wav" -o "${WORK}/x.wav" --chain "${WORK}/missing.json")
+    file(WRITE "${WORK}/not_audio.wav" "hello")
+    run_cli(2 out analyze "${WORK}/not_audio.wav")
+
+elseif(CASE STREQUAL "batch")
+    fixture(noisy "${WORK}/in/a.wav")
+    fixture(tone "${WORK}/in/b.wav")
+    fixture(tone "${WORK}/in/sub/c.wav")
+    file(SHA256 "${WORK}/in/a.wav" hash_before)
+
+    run_cli(0 out batch --chain "${CHAIN}" --in "${WORK}/in" --out "${WORK}/out" --recursive
+            --jobs 2 --json)
+    string(JSON count LENGTH "${out}" files)
+    if(NOT count EQUAL 3)
+        message(FATAL_ERROR "expected 3 files in the report: ${out}")
+    endif()
+    foreach(i RANGE 2)
+        string(JSON status GET "${out}" files ${i} status)
+        if(NOT status STREQUAL "warning")
+            message(FATAL_ERROR "expected a denoise warning for every file: ${out}")
+        endif()
+    endforeach()
+    foreach(f a_clean.wav b_clean.wav sub/c_clean.wav)
+        if(NOT EXISTS "${WORK}/out/${f}")
+            message(FATAL_ERROR "missing output ${f}")
+        endif()
+    endforeach()
+    file(SHA256 "${WORK}/in/a.wav" hash_after)
+    if(NOT hash_before STREQUAL hash_after)
+        message(FATAL_ERROR "batch modified an input file")
+    endif()
+
+    run_cli(3 out batch --chain "${CHAIN}" --in "${WORK}/in" --out "${WORK}/out" --recursive)
+    run_cli(0 out batch --chain "${CHAIN}" --in "${WORK}/in" --out "${WORK}/out" --recursive
+            --overwrite)
+    # Writing next to the inputs with an empty suffix would replace them.
+    # Called directly because an empty argument doesn't survive being forwarded through ARGN.
+    execute_process(COMMAND "${CLI}" batch --chain "${CHAIN}" --in "${WORK}/in" --out "${WORK}/in"
+                            --suffix "" --overwrite
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    if(NOT rc EQUAL 3 OR NOT out MATCHES "would overwrite an input")
+        message(FATAL_ERROR "expected batch to refuse overwriting inputs (exit ${rc}):\n${out}")
+    endif()
+    file(SHA256 "${WORK}/in/a.wav" hash_after)
+    if(NOT hash_before STREQUAL hash_after)
+        message(FATAL_ERROR "batch modified an input file")
+    endif()
+    run_cli(2 out batch --chain "${CHAIN}" --in "${WORK}/nope" --out "${WORK}/out")
+
+elseif(CASE STREQUAL "layers")
+    fixture(noisy "${WORK}/noisy.wav")
+    run_cli(0 out render "${WORK}/noisy.wav" -o "${WORK}/clean.wav" --chain "${LAYERS}"
+            --noise 0-0.9 --noise 2:1.5-2.5 --keep 2:2.6-2.7 --spot 0.3-0.32
+            --removed "${WORK}/removed.wav" --removed-layer 2 --format wavf32 --json)
+    string(JSON warnings LENGTH "${out}" warnings)
+    string(JSON reports LENGTH "${out}" reports)
+    string(JSON second GET "${out}" reports 1 op_index)
+    string(JSON spot GET "${out}" reports 2 type)
+    string(JSON removed GET "${out}" removed)
+    if(NOT warnings EQUAL 0 OR NOT reports EQUAL 3 OR NOT second EQUAL 2 OR NOT spot STREQUAL "spot_fix"
+       OR NOT EXISTS "${WORK}/removed.wav")
+        message(FATAL_ERROR "unexpected layered render: ${out}")
+    endif()
+    run_cli(0 analysis analyze "${WORK}/removed.wav" --json)
+    string(JSON frames GET "${analysis}" frames)
+    if(NOT frames EQUAL 144000)
+        message(FATAL_ERROR "removed audio has ${frames} frames")
+    endif()
+    # Text mode prints a line per layer.
+    run_cli(0 text render "${WORK}/noisy.wav" -o "${WORK}/clean2.wav" --chain "${LAYERS}"
+            --noise 0-0.9 --noise 2:1.5-2.5 --spot 0.3-0.32)
+    if(NOT text MATCHES "denoise layer 1:" OR NOT text MATCHES "denoise layer 2:"
+       OR NOT text MATCHES "spot fix 0.300-0.320 s:")
+        message(FATAL_ERROR "unexpected text report:\n${text}")
+    endif()
+    run_cli(1 out render "${WORK}/noisy.wav" -o "${WORK}/x.wav" --chain "${LAYERS}" --noise 3:0-1)
+    run_cli(1 out render "${WORK}/noisy.wav" -o "${WORK}/x.wav" --chain "${LAYERS}" --noise 0:0-1)
+    run_cli(1 out render "${WORK}/noisy.wav" -o "${WORK}/x.wav" --chain "${CHAIN}" --spot 0-1)
+
+elseif(CASE STREQUAL "noise_profile")
+    fixture(noisy "${WORK}/noisy.wav")
+    run_cli(0 out noise-profile "${WORK}/noisy.wav" --noise 0-0.9 --fft 2048
+            --dump "${WORK}/profile.csv")
+    file(STRINGS "${WORK}/profile.csv" lines)
+    list(LENGTH lines count)
+    list(GET lines 0 header)
+    if(NOT header STREQUAL "bin,freq_hz,ch0_mean_db,ch0_std_db" OR NOT count EQUAL 1026)
+        message(FATAL_ERROR "unexpected profile: ${header}, ${count} lines")
+    endif()
+
+else()
+    message(FATAL_ERROR "unknown CASE ${CASE}")
+endif()

@@ -1,5 +1,9 @@
 include(FetchContent)
 
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
 # Every dependency is pinned by tag or commit and by archive hash. Bump the URL
 # and the hash together, and log the bump in docs/DECISIONS.md.
 

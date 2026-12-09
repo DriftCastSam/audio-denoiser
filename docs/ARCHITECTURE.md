@@ -34,20 +34,24 @@ original AudioBuffer ──► Op 1 ──► Op 2 ──► ... ──► Op N 
                           └────────┴── OpContext ───┘
                                noise regions (original frames)
                                cancel flag
-                               RenderCache*
+                               timing still matches original?
 ```
 
 - Each op is a pure function of (input buffer, its params, `OpContext`). Running the same chain on
   the same input twice gives bit-identical output.
 - Ops return `OpResult { buffer, warnings }`. Problems the user should see (no noise regions,
   ceiling limited the normalize gain) are warnings, not exceptions.
-- Expensive intermediates that only depend on part of the input (Denoise's STFT and noise profile)
-  live in a `RenderCache` owned by whoever calls `Chain::render`. Dropping the cache changes speed,
-  never output. This is what makes dragging the Denoise reduction or sensitivity sliders cheap:
-  only the mask and the inverse STFT are recomputed.
-- Noise regions are stored in original-clip frames. Denoise learns its profile from its own input
-  buffer, which is only valid while nothing before it changes the clip's length or timing. Trim is
-  the only op that does, so Denoise refuses to run after a Trim and warns instead.
+- There is no render cache. A full render of 60 s of stereo takes about 250 ms, so every edit
+  re-renders the whole chain. Denoise streams STFT frames through a ring buffer sized by its time
+  smoothing, so memory doesn't grow with clip length.
+- Regions belong to the ops that use them (a Denoise layer's noise and keep regions, a Spot fix's
+  regions) and are stored in original-clip frames. Each op applies them to its own input, which is
+  only valid while nothing before it changes the clip's length or timing. Trim is the only op that
+  does, so ops with regions refuse to run after a Trim and warn instead.
+- Several Denoise ops make layers: each learns from what the previous ones left behind.
+- Ops can return a report (JSON) describing what they did. `Chain::render` can also return what one
+  op removed (its input minus its output), which is what the app plays when the user listens to
+  the removed sound.
 
 ## Threads in the app
 
@@ -56,7 +60,7 @@ original AudioBuffer ──► Op 1 ──► Op 2 ──► ... ──► Op N 
 | Message | UI, edits, undo snapshots | Render or decode |
 | Render | `Chain::render`, spectrogram, analysis, waveform pyramid | Touch Components |
 | Audio | Reads the current playback buffer | Allocate, lock, do file I/O, free buffers |
-| Batch pool | One file per job | Share a `RenderCache` between jobs |
+| Batch pool | One file per job | Share mutable state between jobs |
 
 The render result is published to the audio thread by an atomic `shared_ptr` swap. The buffer
 it replaces is handed back to the message thread to be freed, so the audio thread never runs a
@@ -67,7 +71,7 @@ the cancel flag, which ops check at least once per STFT block or every ~64k samp
 
 ## Persistence
 
-- **Preset:** chain only, JSON (`"format": "clipclean-chain"`). From M5 a preset can also carry a
+- **Preset:** chain without regions, JSON (`"format": "clipclean-chain"`). From M5 a preset can also carry a
   shared noise profile learned from several clips, for batch denoising.
 - **Sidecar:** chain + noise regions for one source clip, stored in the app data folder and keyed
   by a hash of the clip's audio content. Nothing is written next to source files.
