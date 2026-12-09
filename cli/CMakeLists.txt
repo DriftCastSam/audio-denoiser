@@ -1,3 +1,11 @@
+add_library(clipclean_cli_io STATIC AudioIO.cpp)
+target_include_directories(clipclean_cli_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(clipclean_cli_io PUBLIC clipclean::core clipclean::juce_formats)
+clipclean_set_warnings(clipclean_cli_io ON)
+
 add_executable(clipclean-cli main.cpp)
-target_link_libraries(clipclean-cli PRIVATE clipclean::core clipclean::juce_formats)
+target_link_libraries(clipclean-cli PRIVATE clipclean_cli_io)
+if(WIN32)
+    target_link_libraries(clipclean-cli PRIVATE shell32)
+endif()
 clipclean_set_warnings(clipclean-cli ON)

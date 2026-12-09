@@ -8,7 +8,7 @@
 - `core/` never includes or links JUCE. A test (`core_has_no_juce`) and a configure-time check
   enforce it.
 - Ops are pure: output depends only on the input buffer, the op's parameters and the
-  `OpContext`. Anything cached goes through `RenderCache`.
+  `OpContext`. No state survives between renders.
 - New third-party dependencies need an entry in `docs/DECISIONS.md` with license and reason, and
   must be pinned by tag or commit plus archive hash in `cmake/Dependencies.cmake`.
 

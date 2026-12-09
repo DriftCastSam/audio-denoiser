@@ -68,7 +68,7 @@ The repository root is the project root.
 │   │   ├── Region.hpp
 │   │   ├── Op.hpp              # Op interface + registry
 │   │   ├── Chain.hpp           # ordered list of ops, render()
-│   │   ├── ops/                # Gain, Eq, Denoise, Normalize, Trim, Fade, DcRemove
+│   │   ├── ops/                # Gain, Eq, Denoise, Declick, Normalize, Trim, Fade, DcRemove
 │   │   ├── dsp/                # Biquad, Stft, NoiseProfile, Smoothing
 │   │   ├── Analysis.hpp        # peak, RMS, LUFS, true peak, clip detection
 │   │   └── Serialization.hpp   # chain/preset <-> JSON
@@ -117,21 +117,26 @@ The repository root is the project root.
 ```cpp
 struct Region { int64_t start; int64_t end; }; // sample frames, [start, end)
 ```
-A clip carries:
-- `noiseRegions` — `std::vector<Region>`: noise-only segments used by Denoise.
-- `selection` — `std::optional<Region>`: current UI selection, used for "Trim to selection" and loop preview.
+A clip carries `selection` (`std::optional<Region>`): the current UI selection, used for "Trim to selection", loop preview and creating regions.
+
+Every other region belongs to the op that uses it, stored in the op's parameters:
+- Denoise: `noise_regions` (what to learn the noise from) and `keep_regions` (where not to remove anything).
+- Spot fix: `regions` (what to turn down).
+
+All op regions are in original-clip frames.
 
 ### 4.3 Op
 ```cpp
 struct OpContext {
-    const std::vector<Region>& noiseRegions; // in ORIGINAL clip frames
     const std::atomic<bool>* cancel;          // may be null
-    RenderCache* cache;                       // may be null; owned by the caller
+    bool timingMatchesOriginal;               // false after an op that changed length/timing
 };
 
 struct OpResult {
     AudioBuffer buffer;
     std::vector<std::string> warnings;
+    nlohmann::json report;                    // what the op did, for the UI and --json; may be null
+    bool cancelled;
 };
 
 class Op {
@@ -147,12 +152,13 @@ public:
 };
 ```
 - An op registry maps `typeId` to a factory, used for deserialization.
-- **Region coordinate rule:** noise regions are always stored in original-clip frames. Denoise learns its profile from its own input buffer (so gain or EQ placed before it are accounted for), using the regions as stored. This is only valid when no op before Denoise changes length or timing. If a Trim precedes Denoise, Denoise passes through and warns ("Move Denoise before Trim"). The default chain puts Denoise before Trim (see §5.8).
-- **Caching:** ops hold no state between renders. Expensive intermediates (Denoise STFT and noise profile) live in a `RenderCache` owned by the chain's caller and passed through `OpContext`. Dropping the cache never changes output, only speed.
+- **Region coordinate rule:** op regions are stored in original-clip frames and applied to the op's own input buffer. This is only valid when no op before it changes length or timing. If a Trim precedes an op that has regions, that op passes through and warns ("Move Denoise before Trim"). The default chain puts Trim after the ops that use regions (see §5.8).
+- **Caching:** ops hold no state between renders, and v1 has no render cache: the full default chain with Denoise renders 60 s of stereo in about 250 ms (see `docs/PERF.md`). If M3's ~200 ms preview target is missed on long clips, add a cache owned by the chain's caller and passed through `OpContext`, so ops stay pure.
 
 ### 4.4 Chain
 - Ordered `std::vector<std::unique_ptr<Op>>`.
-- `AudioBuffer render(const AudioBuffer& original, const ClipState&, cancel)`. Applies enabled ops in order.
+- `RenderResult render(const AudioBuffer& original, const RenderOptions&, cancel)`. Applies enabled ops in order. The result holds the output buffer, warnings and each op's report.
+- `RenderOptions::removedOf` (op index, optional): the result also holds what that op removed, `input − output` of that op, sample by sample. Not available for ops that change length (Trim); requesting it there returns a warning instead.
 - Serializable to and from JSON (this is also the preset format).
 
 ### 4.5 Preset / sidecar JSON
@@ -165,7 +171,10 @@ public:
     { "type": "denoise", "enabled": true,
       "reduction_db": 12.0, "sensitivity": 1.5,
       "freq_smoothing_hz": 120.0, "time_smoothing_ms": 40.0,
-      "fft_size": 2048 },
+      "fft_size": 2048, "knee_db": 1.0,
+      "noise_regions": [[9600, 86400]], "keep_regions": [] },
+    { "type": "spot_fix", "enabled": true, "mode": "match_surroundings",
+      "gain_db": -20.0, "fade_ms": 5.0, "regions": [[56400, 57600]] },
     { "type": "eq", "enabled": true, "bands": [
       { "kind": "low_cut", "freq": 80.0, "slope_db_oct": 24 },
       { "kind": "peak", "freq": 3000.0, "gain_db": -3.0, "q": 1.2 }
@@ -175,8 +184,8 @@ public:
   ]
 }
 ```
-- **Preset** = chain only (no regions). Batch-applicable.
-- **Project sidecar** = `<hash>.clipclean.json` in the app data folder (`juce::File::userApplicationDataDirectory`/ClipClean/sidecars), keyed by a hash of the source file's audio content. Nothing is written next to the source, so asset folders under version control stay clean, and sidecars survive renames and moves. Contains chain + noise regions + source file name (for display) + hash.
+- **Preset** = chain without regions (`noise_regions`, `keep_regions` and spot fix `regions` are dropped when saving a preset). Batch-applicable.
+- **Project sidecar** = `<hash>.clipclean.json` in the app data folder (`juce::File::userApplicationDataDirectory`/ClipClean/sidecars), keyed by a hash of the source file's audio content. Nothing is written next to the source, so asset folders under version control stay clean, and sidecars survive renames and moves. Contains the chain with its regions + source file name (for display) + hash.
 - Unknown fields are ignored. Unknown op types are kept as opaque JSON and passed through on save, with a warning in the UI.
 - Version migrations go in `Serialization.cpp`.
 
@@ -217,8 +226,8 @@ Stationary-noise reduction using a noise profile learned from user-marked region
 - Profile per channel. For stereo, also offer `link_channels` (**false**). When true, use the average profile across channels.
 
 **Mask**
-- `thresh_db[k] = mean_db[k] + sensitivity · std_db[k]`. `sensitivity`: 0 … 4, **1.5**.
-- Soft knee: `m = sigmoid((|X|_db − thresh_db) / knee_db)` with `knee_db` = 3 (constant, not exposed in v1).
+- `thresh_db[k] = mean_db[k] + sensitivity · max(std_db[k], 5.57)`. `sensitivity`: 0 … 4, **1.5**. 5.57 dB is the spread of the dB magnitude of random (Gaussian) noise; flooring at it keeps a steady tone or hum, whose spread is near zero, from sitting right on the threshold and only being half removed.
+- Soft knee: `m = sigmoid((|X|_db − thresh_db) / knee_db)`. `knee_db`: 0 … 6, **1**. 0 is a hard gate (`m` = 1 above the threshold, 0 below). A wider knee lets part of every noise bin through (a bin at the noise's RMS level keeps about 12 % of its level with a 3 dB knee), a narrower one risks musical noise on bins hovering near the threshold. Exposed as a user setting because the trade-off is a matter of taste and material.
 - Smooth the mask:
   - frequency: box/triangular kernel of width `freq_smoothing_hz` (0 … 1000, **120**), converted to bins.
   - time: box/triangular kernel of width `time_smoothing_ms` (0 … 300, **40**), converted to frames.
@@ -226,11 +235,27 @@ Stationary-noise reduction using a noise profile learned from user-marked region
 - Gain: `g = floor + (1 − floor) · m_smoothed`, `floor = 10^(−reduction_db/20)`. `reduction_db`: 0 … 48, **12**.
 - Multiply the complex STFT by g (phase untouched), then iSTFT.
 
+**Layers**
+- A chain can hold several Denoise ops. Each is a layer with its own `noise_regions` and `keep_regions`, and learns from its own input, so layer 2 learns from what layer 1 left behind. In the UI, regions for layer N are drawn and edited on layer N's input.
+- Layers work best when each one is gentle and targets one steady noise (hiss, fan, hum). Every pass adds a little musical noise, so stacking many strong layers sounds worse than one well-tuned one. One-off sounds (creaks, ticks, a recorder starting) are not a pattern: marking one as noise teaches the layer to cut anything that loud in those frequencies everywhere. Use Spot fix (§5.10) for those.
+- When a layer's noise regions add up to less than 0.25 s, the warning suggests Spot fix.
+
+**Keep regions**
+- Inside a keep region the layer's output equals its input. The blend ramps over 5 ms (raised cosine) just outside each edge, so there's no step. For sounds the gate would remove but the user wants (a breath, a soft tail, a texture).
+
+**Report** (`OpResult::report`, shown under the layer in the chain panel)
+- `noise_seconds`, `frames_used`, `fft_size`.
+- `removed_db`: total energy of the layer's output relative to its input.
+- `floor_before_dbfs`, `floor_after_dbfs`: 10th percentile of 50 ms RMS (all channels), a stand-in for the noise floor.
+- `bands`: per octave band (31.5 Hz to 16 kHz), what the gate did to the energy in dB, measured in the STFT while gating (keep regions are not reflected).
+- `gated_fraction`: share of time-frequency bins whose smoothed mask is below 0.5.
+- `profile_mean_db`: the learned noise profile per bin, averaged over channels (for the profile plot, §8.4).
+
 **Behavior**
 - No noise regions → op is a passthrough and reports a warning ("Mark at least one noise region"). It must not throw.
 - Total noise duration < 0.25 s → process, but warn about an unreliable profile.
 - Clip shorter than `fft_size` → zero-pad and process, crop back to length.
-- `sensitivity` and `reduction_db` must be cheap to re-render. Cache the STFT and the noise profile keyed on (buffer identity, fft_size, regions) so that tweaking only re-does mask + iSTFT.
+- `sensitivity` and `reduction_db` must be cheap to re-render. A full render is fast enough without a cache (see §4.3).
 
 **Shared profile for batch (M5):** a noise profile (mean_db/std_db per bin, plus fft_size and sample rate) can be learned from noise regions marked across several clips (typically 5 to 10 out of a batch recorded in the same conditions) and stored in a preset. When a preset carries a profile, Denoise uses it for files without their own regions. If the file's sample rate or fft_size differs from the profile's, Denoise passes through and warns.
 
@@ -242,7 +267,7 @@ Stationary-noise reduction using a noise profile learned from user-marked region
 - `rms`: target −40 … −6 dBFS, **−20**. RMS over the whole clip, all channels.
 - `lufs`: target −36 … −6 LUFS, **−18**. Integrated loudness via libebur128.
 - `peak_ceiling_dbfs`: −12 … 0, **−1**. True peak (libebur128 `EBUR128_MODE_TRUE_PEAK`). If the LUFS gain would push true peak above the ceiling, reduce gain to meet the ceiling and emit a warning stating the achieved LUFS. No limiter in v1.
-- Clips too short for integrated loudness (< 400 ms, gated block issue): fall back to short-term/momentary max or RMS, and warn. Document the choice.
+- Clips too short for integrated loudness (< 400 ms, no complete gating block): measure K-weighted loudness over the whole clip without gating, and warn.
 
 ### 5.6 Trim
 - `mode`: `silence` | `selection` | `manual`.
@@ -252,12 +277,56 @@ Stationary-noise reduction using a noise profile learned from user-marked region
 
 ### 5.7 Fade
 - `in_ms`: 0 … 5000, **5**. `out_ms`: 0 … 5000, **10**.
-- `curve`: `linear` | **`equal_power`** (sin/cos) | `exponential`.
+- `curve`: `linear` | **`equal_power`** (sin/cos) | `exponential` (linear in dB over 60 dB, offset to start at zero: `(10^(3t) − 1) / 999`).
 - If in + out > length, scale both proportionally.
 
 ### 5.8 Default chain for a new clip
 `dc_remove` → `denoise` (disabled until noise regions exist) → `eq` (empty) → `trim` (silence, disabled) → `normalize` (peak, disabled) → `fade` (enabled, 5/10 ms).
-The user can reorder, add, remove and toggle ops.
+The user can reorder, add, remove and toggle ops, add more Denoise layers and Spot fix ops. When Declick (§5.9) is built it goes between `dc_remove` and `denoise`, disabled, so that clicks inside a noise region don't inflate the noise profile's spread.
+
+### 5.9 Declick
+Finds short impulsive clicks (mouth clicks, mic and cable ticks, digital glitches) and rebuilds the damaged samples from the audio around them. Stationary noise is Denoise's job; Declick only handles events a few milliseconds long that Denoise, by design, keeps because they rise above its threshold.
+
+Motivating case (first real recording, 2026-12-09): a click 3 ms long, 15 dB above the room tone and much brighter than it, survived Denoise and stood 11 dB above the cleaned floor.
+
+**Detection**
+- Per channel, fit a linear predictor (autocorrelation method, Levinson-Durbin, order `p` = round(32 · fs / 48000)) on 50 ms blocks with 50 % overlap, Hann-windowed for the fit.
+- Prediction error `e[n]` of the unwindowed signal. Robust scale per block: `σ = 1.4826 · median(|e|)`.
+- A sample is suspect when `|e[n]| > threshold_sigma · σ`.
+- Suspect samples closer than 1 ms are merged into one event. Each event is widened by `p / 2` samples on each side, because a click disturbs the predictor for about `p` samples.
+- An event is a click when its widened length is at most `max_click_ms`. Longer events are left alone and counted.
+- An event is only repaired when the background around it is quiet: RMS over the 20 ms before it and over the 20 ms after it (excluding the event) are both below `max_background_db`. The audio right after a footstep or impact attack is loud, so this protects the attacks of footsteps, impacts and plosives, which a predictor also flags.
+- `link_channels`: an event found in any channel is repaired in all channels at the same frames.
+
+**Repair**
+- Least-squares AR interpolation: the event's samples are replaced by the values that minimize the prediction error of a predictor fitted on clean audio around the event (`2p` samples before and after, at least 10 ms each side). Solved as a small symmetric positive-definite system in `double` (Cholesky), size = event length.
+- Samples outside repaired events are bit-identical to the input.
+
+**Parameters**
+- `threshold_sigma`: 3 … 15, **8**. Lower catches quieter clicks and risks touching real sound.
+- `max_click_ms`: 0.5 … 20, **5**.
+- `max_background_db`: −90 … 0 dBFS, **−45**. 0 repairs everywhere.
+- `link_channels`: **true**.
+
+**Behavior**
+- Reports "Repaired N clicks (X ms total)" and, when any were skipped, "Left N longer events alone (over max_click_ms)" as op warnings, so the user can see what it did.
+- Checks `cancel` once per block.
+- Tooltips (§8.4), for example threshold: "Threshold (σ): how far a sample has to stray from what the surrounding audio predicts before it counts as a click, in multiples of the typical prediction error. Lower catches quieter clicks but may start nibbling at real transients. Default 8."
+
+**Not covered:** softer, longer bumps (10 to 20 ms, a few dB above the room tone, such as chair creaks or rustle) aren't clicks and Declick deliberately leaves them alone. See §13 for the options.
+
+### 5.10 Spot fix
+Turns down regions the user marks by hand: one-off sounds in pauses that no pattern-based tool should touch (creaks, rustle, ticks, a recorder starting).
+
+- `regions`: list of regions in original-clip frames.
+- `mode`: **`match_surroundings`** | `gain`.
+  - `match_surroundings`: per region and channel, scale so the region's RMS equals the RMS of the 50 ms just before and just after it (averaged). Never boosts: the gain is capped at 0 dB. The result sits at the level of the room tone around it, so there's no hole of silence.
+  - `gain`: apply `gain_db` (−60 … 0, **−20**).
+- `fade_ms`: 0.5 … 50, **5**. Raised-cosine ramps inside each region's edges; shortened to half the region's length when the region is shorter than two fades. No ramp on an edge that is the start or end of the clip.
+- Overlapping regions are merged before processing.
+- No regions → passthrough and warning ("Mark at least one region to fix").
+- Report: per region, its start and end in seconds and the gain applied in dB.
+- Removed audio (§4.4) works for Spot fix like any other op.
 
 ---
 
@@ -272,11 +341,14 @@ The CLI exists for batch use **and so the DSP can be verified headlessly**. Ever
 
 ```
 clipclean-cli analyze <in>
-clipclean-cli render  <in> -o <out> --chain <preset.json> [--noise 0.0-0.8,3.2-3.6] [--format wav24|wav16|wavf32]
+clipclean-cli render  <in> -o <out> --chain <chain.json> [--noise [N:]0.0-0.8,3.2-3.6] [--keep [N:]ranges]
+                      [--spot [N:]ranges] [--removed <file.wav> [--removed-layer N]] [--format wav24|wav16|wavf32]
 clipclean-cli batch   --chain <preset.json> --in <dir> --out <dir> [--recursive] [--suffix _clean] [--overwrite] [--jobs N]
 clipclean-cli noise-profile <in> --noise <ranges> [--fft 2048] --dump <profile.csv>   # debug aid
 ```
-- `--noise` ranges are in seconds.
+- Ranges are in seconds. `N:` picks which Denoise layer (for `--noise`, `--keep`) or which Spot fix op (for `--spot`) gets them, counting from 1 in chain order; it defaults to 1. Each flag can be repeated. Command-line ranges are added to any regions already in the chain file.
+- `--removed` writes what Denoise layer N (`--removed-layer`, default 1) removed, as a WAV in the same format.
+- `--json` output includes each op's report.
 - In batch mode, noise regions come from each file's sidecar if present. Otherwise Denoise passes through with a warning in the batch report.
 - Exit codes: 0 ok, 1 usage error, 2 I/O error, 3 processing error. `--json` flag makes the output machine-readable.
 
@@ -315,13 +387,17 @@ clipclean-cli noise-profile <in> --noise <ranges> [--fft 2048] --dump <profile.c
 - List of ops with enable checkboxes and drag-to-reorder. "+" adds an op from a menu.
 - Editor for the selected op:
   - Sliders with numeric entry, double-click resets to default.
+  - Every parameter has a hover tooltip saying what it does in audible terms and what pushing it either way costs. Users include audio professionals, so tooltips are precise (units, range, default) and don't talk down. The text lives next to the parameter definitions so the CLI help and docs can reuse it. Denoise knee, for example: "Knee (dB): how gradually Denoise moves between cutting and keeping a frequency band near the threshold. Low values remove more noise but bands hovering near the threshold can flicker, heard as watery or chirpy artifacts (musical noise). High values sound smoother but let more noise through. 0 is a hard gate. Default 1 dB."
   - EQ: interactive response curve with draggable band nodes (freq/gain on drag, Q on wheel), drawn over a live spectrum of the clip.
-  - Denoise: a "Noise regions: N (total X.XX s)" label, a button to jump to them, and a plot of the noise profile (mean_db per bin) once computed.
+  - Denoise: shown as numbered layers. Each layer has a "Noise regions: N (total X.XX s)" label, a button to jump to them, its keep regions, a plot of its noise profile, and its report (§5.4) in a compact form: floor before → after, removed per octave band.
+  - Selecting a Denoise layer shows the waveform and spectrogram of that layer's input, with its noise regions (red) and keep regions (green) on top. Adding a layer starts it on the previous layer's output.
+  - Spot fix: its regions (amber) on the waveform, mode, gain and fade.
 - Op warnings show as an icon with a tooltip on the op row.
 
 ### 8.5 Preview and A/B
 - Any parameter change triggers a re-render on a background thread (`juce::ThreadPool` or a dedicated thread), debounced 120 ms. An in-flight render is cancelled through the cancel flag.
 - When the render completes, the result buffer is swapped in atomically (shared_ptr swap) for playback. **No allocation, locks or file I/O on the audio thread.**
+- `R` key / toolbar toggle: listen to what the selected op removed (§4.4), so the user can hear whether anything wanted went with the noise, then add a keep region or back the layer off. The spectrogram follows the same choice.
 - `B` key / toolbar toggle: A = original, B = processed. Playhead position is kept when toggling. Loudness-matched A/B is an option (toggle), so "louder" doesn't get mistaken for "better".
 - `Space` play/stop. `L` toggles loop-on-selection.
 
@@ -377,6 +453,14 @@ clipclean-cli noise-profile <in> --noise <ranges> [--fft 2048] --dump <profile.c
 - **Denoise on synthetic data:** 1 kHz + 440 Hz tones at −12 dBFS each, gated on/off, plus white noise at −40 dBFS, with the first 0.5 s noise-only. Requirements: noise-only segment energy reduced by ≥ (reduction_db − 2) dB, tone level (measured per tone with a Goertzel filter, not broadband energy) changed by < 0.5 dB.
 - **Denoise after gain:** a +6 dB Gain placed before Denoise does not change how much noise is removed (profile is learned from Denoise's input).
 - **Denoise after trim:** passthrough + warning.
+- **Denoise layers:** a second layer with regions on a leftover steady tone (a 3 kHz whine added under the first layer's noise and absent from its regions) removes the whine by ≥ (reduction_db − 2) dB and leaves the first layer's speech-band tone within 0.5 dB.
+- **Keep regions:** output inside a keep region equals the input exactly (bit-identical away from the 5 ms ramps); outside, it matches the render without keep regions.
+- **Removed audio:** input − output of the chosen op, so output + removed reconstructs the op's input within float rounding.
+- **Denoise report:** `removed_db` agrees with energies measured directly on the input and output within 0.1 dB; noise-only bands drop by about the reduction, bands holding the tones don't; with reduction 0 every value is 0 dB.
+- **Spot fix:** a 20 ms burst 10 dB above −60 dBFS noise comes out within 1 dB of the surrounding RMS in `match_surroundings` mode; samples outside the region are bit-identical; `gain` mode applies exactly `gain_db` between the fades.
+- **Declick repairs clicks:** −60 dBFS noise with 20 inserted clicks (1 to 4 ms, 15 to 30 dB above the noise, random shapes, seeded). At least 19 of 20 found; RMS over each repaired event within 3 dB of the surrounding noise; samples outside repaired events bit-identical.
+- **Declick leaves clean audio alone:** tones, pink noise and a voice-like signal without clicks come out bit-identical.
+- **Declick protects transients:** a synthetic footstep (sharp attack, decaying noise burst peaking at −10 dBFS) is untouched with default parameters.
 - **Denoise no regions:** passthrough + warning.
 - **Normalize LUFS:** result within ±0.1 LU of target on a 10 s pink noise fixture. The ceiling constraint is respected.
 - **Normalize peak:** exact to ±0.01 dB.
@@ -414,6 +498,14 @@ Each milestone ends with: a green CI on Linux and Windows, all tests passing, an
 - CLI `analyze`, `render`, `batch`, `noise-profile`.
 - ✅ Accept: all of §11.1 and §11.2 pass. Benchmark meets the target or the gap is documented.
 
+**M1b — Layers, keep regions, spot fix, removed audio**
+- Regions move into ops (§4.2). Denoise layers with their own noise and keep regions, the layer report, Spot fix (§5.10), removed-audio render, CLI flags (§7).
+- ✅ Accept: the §11.1 tests for layers, keep regions, removed audio, reports and Spot fix pass, and on the first real recording the CLI can remove the bumps at 0.3 to 1.6 s with Spot fix and write the removed audio of each layer.
+
+**Later — Declick**
+- Declick op (§5.9) for automatic click repair, mainly for batch work. Spec is ready; not scheduled.
+- ✅ Accept: the §11.1 Declick tests pass, and the 3 ms click at 1.18 s in the first real recording is repaired without touching the speech.
+
 **M2 — App: load, view, play**
 - Open file / folder, clip list, waveform with zoom/scroll, playback with playhead, analysis readout.
 - ✅ Accept: open a 10 min WAV, scroll and zoom smoothly, play without dropouts.
@@ -450,6 +542,9 @@ Each milestone ends with: a green CI on Linux and Windows, all tests passing, an
 - [x] CLI file I/O: link `juce_audio_formats`.
 - [ ] Plugin shape (M8): realtime insert (needs a streaming core API next to the whole-buffer one) vs offline/ARA (reuses the whole-buffer core). Also which hosts matter most.
 - [ ] JUCE 9 vs JUCE 8: pinned to 9.0.7 because the 8.x line only gets security releases now. Confirm.
+- [x] Denoise soft knee: user setting `knee_db`, default 1 dB (the spec's fixed 3 dB missed the §11.1 requirement). See `docs/DECISIONS.md`.
+- [ ] Recording a clip from an audio input inside the app (requested 2026-12-09, for quick listening tests). Not yet placed in a milestone.
+- [x] Softer, longer bumps in pauses: Spot fix (§5.10), manual. A gate/expander stays an option for batch work later.
 
 ---
 
