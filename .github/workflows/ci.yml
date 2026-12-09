@@ -29,7 +29,7 @@ jobs:
             preset: release
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -60,7 +60,7 @@ jobs:
   format:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Pinned so CI and local runs agree; clang-format output changes between
       # major versions.
       - name: Check formatting
